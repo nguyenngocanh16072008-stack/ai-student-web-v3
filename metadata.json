@@ -1,0 +1,8 @@
+{
+  "name": "Remix Remix AI STUDENT – Sinh viên AI – Trợ lý học tập thông minh",
+  "description": "Nền tảng hỗ trợ sinh viên năm nhất ngành CNTT tự học lập trình C++ chủ động, hiểu bản chất thuật toán và không chép đáp án.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

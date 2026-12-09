@@ -1,0 +1,35 @@
+/*
+ * File này định nghĩa cấu hình CSS toàn cục và bộ phông chữ cho toàn bộ website AI STUDENT.
+ * Nhiệm vụ: nạp Tailwind CSS v4 và thiết lập kiểu chữ học thuật hỗ trợ đầy đủ tiếng Việt.
+ */
+
+@import "tailwindcss";
+
+/* Khai báo các biến phông chữ tùy chỉnh dùng chung trong Tailwind */
+@theme {
+  --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-sans: "Be Vietnam Pro", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+/* Thiết lập mặc định cho thẻ html và body nhằm tối ưu khả năng đọc tiếng Việt */
+@layer base {
+  html {
+    font-family: var(--font-sans); /* Phông chữ chính cho nội dung văn bản */
+    scroll-behavior: smooth; /* Cuộn trang mượt mà khi di chuyển */
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    font-family: var(--font-display); /* Phông chữ nổi bật cho tiêu đề */
+  }
+}
+
+/* Tôn trọng tùy chọn giảm chuyển động của người dùng để bảo đảm khả năng tiếp cận */
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+}
