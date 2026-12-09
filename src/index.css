@@ -4,6 +4,19 @@
  */
 
 @import "tailwindcss";
+@import "katex/dist/katex.min.css";
+
+/* Đảm bảo công thức toán KaTeX hiển thị sắc nét và không làm tràn khung tin nhắn */
+.katex {
+  font-size: 1.02em;
+}
+
+.katex-display {
+  margin: 0.65rem 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding-bottom: 0.15rem;
+}
 
 /* Khai báo các biến phông chữ tùy chỉnh dùng chung trong Tailwind */
 @theme {

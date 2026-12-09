@@ -10,11 +10,23 @@ import { useEffect, useRef, useState } from 'react'; // Các Hook cơ bản củ
 import {
   AlertCircle,
   MessageSquarePlus,
+  Mic,
+  MicOff,
   RotateCcw,
   Send,
-} from 'lucide-react'; // Biểu tượng trực quan cho các nút thao tác và cảnh báo lỗi
+  Square,
+  Volume2,
+} from 'lucide-react'; // Biểu tượng trực quan cho các nút thao tác, giọng nói và cảnh báo lỗi
 import { ChatMessageContent } from '../components/ChatMessageContent'; // Hiển thị nội dung tin nhắn và khối code C++ nền tối
 import { StudentAvatar } from '../components/StudentAvatar'; // Ảnh đại diện 2D của nhân vật Sinh viên AI
+import {
+  getSpeechRecognitionConstructor,
+  isSpeechSynthesisSupported,
+  mapSpeechRecognitionError,
+  pickVietnameseVoice,
+  prepareTextForVietnameseSpeech,
+  type BrowserSpeechRecognition,
+} from '../utils/speech'; // Tiện ích Web Speech API nhận diện giọng nói và đọc to tiếng Việt
 
 // Khóa dùng để lưu lịch sử trò chuyện trong sessionStorage suốt phiên làm việc hiện tại
 const CHAT_SESSION_STORAGE_KEY = 'ai_student_chat_session_v1';
@@ -179,9 +191,35 @@ export function ChatPage({ pendingPrompt, onConsumePendingPrompt }: ChatPageProp
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   // Lưu bản chụp danh sách tin nhắn của lượt gửi bị lỗi để nút "Thử gửi lại" gọi lại chính xác
   const [failedConversation, setFailedConversation] = useState<ChatMessage[] | null>(null);
+  // Trạng thái đang lắng nghe micro nhận diện giọng nói tiếng Việt (Web Speech API)
+  const [isListening, setIsListening] = useState(false);
+  // Thông báo nhẹ khi trình duyệt không hỗ trợ micro/loa hoặc chưa cấp quyền
+  const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
+  // Mã tin nhắn AI đang được đọc to (null nếu hiện không đọc câu nào)
+  const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
 
   // Tham chiếu tới chính vùng cuộn của danh sách tin nhắn để không làm cuộn lệch toàn trang web
   const messageListContainerRef = useRef<HTMLDivElement | null>(null);
+  // Tham chiếu phiên nhận diện giọng nói đang hoạt động và phần chữ có sẵn trước khi bấm micro
+  const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
+  const voiceBaseInputRef = useRef<string>('');
+
+  // Dọn dẹp micro và dừng đọc giọng nói nếu người dùng rời khỏi trang Phòng chat AI
+  useEffect(() => {
+    return () => {
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.abort();
+        } catch {
+          // Bỏ qua nếu phiên nhận diện đã đóng trước đó
+        }
+        recognitionRef.current = null;
+      }
+      if (isSpeechSynthesisSupported()) {
+        window.speechSynthesis.cancel();
+      }
+    };
+  }, []);
 
   // Lưu lịch sử hội thoại vào sessionStorage mỗi khi danh sách tin nhắn thay đổi
   useEffect(() => {
@@ -281,6 +319,16 @@ export function ChatPage({ pendingPrompt, onConsumePendingPrompt }: ChatPageProp
       return;
     }
 
+    // Nếu đang bật micro thu âm thì dừng gọn trước khi gửi tin nhắn
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.stop();
+      } catch {
+        // Bỏ qua nếu phiên nghe đã dừng
+      }
+      setIsListening(false);
+    }
+
     // Tạo tin nhắn mới của người học với giờ gửi hiện tại
     const userMessage: ChatMessage = {
       id: `user-${Date.now()}`,
@@ -293,6 +341,7 @@ export function ChatPage({ pendingPrompt, onConsumePendingPrompt }: ChatPageProp
     const updatedMessages = [...messages, userMessage];
     setMessages(updatedMessages);
     setInputText('');
+    setVoiceNotice(null);
 
     // Gọi máy chủ lấy câu trả lời từ Gemini kèm lịch sử hội thoại mới nhất
     await requestAiReply(updatedMessages);
@@ -340,24 +389,168 @@ export function ChatPage({ pendingPrompt, onConsumePendingPrompt }: ChatPageProp
   };
 
   /*
-   * Hàm bắt đầu cuộc trò chuyện mới: xóa lịch sử hiện tại, xóa lỗi và quay về lời chào ban đầu.
+   * Hàm bắt đầu cuộc trò chuyện mới: xóa lịch sử hiện tại, dừng giọng đọc/micro và quay về lời chào ban đầu.
    */
   const handleStartNewConversation = () => {
     if (isLoading) {
       return;
     }
 
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.abort();
+      } catch {
+        // Bỏ qua
+      }
+      recognitionRef.current = null;
+      setIsListening(false);
+    }
+
+    if (isSpeechSynthesisSupported()) {
+      window.speechSynthesis.cancel();
+    }
+    setSpeakingMessageId(null);
+
     const freshConversation = [createWelcomeMessage()];
     setMessages(freshConversation);
     setInputText('');
     setErrorMessage(null);
     setFailedConversation(null);
+    setVoiceNotice(null);
 
     try {
       window.sessionStorage.removeItem(CHAT_SESSION_STORAGE_KEY);
     } catch {
       // Bỏ qua nếu không truy cập được sessionStorage
     }
+  };
+
+  /*
+   * Hàm bật/tắt nhận diện giọng nói tiếng Việt (Web Speech API) để người học nói thay vì gõ.
+   */
+  const handleToggleVoiceInput = () => {
+    if (isLoading) {
+      return;
+    }
+
+    // Nếu đang nghe thì dừng lại và giữ nguyên phần chữ đã chuyển đổi trong ô nhập
+    if (isListening && recognitionRef.current) {
+      try {
+        recognitionRef.current.stop();
+      } catch {
+        // Bỏ qua
+      }
+      setIsListening(false);
+      return;
+    }
+
+    const SpeechRecognitionCtor = getSpeechRecognitionConstructor();
+    if (!SpeechRecognitionCtor) {
+      setVoiceNotice(
+        'Trình duyệt hiện tại chưa hỗ trợ nhận diện giọng nói. Bạn hãy dùng Chrome/Edge hoặc gõ trực tiếp nhé.',
+      );
+      return;
+    }
+
+    setVoiceNotice(null);
+    voiceBaseInputRef.current = inputText.trim();
+
+    try {
+      const recognition = new SpeechRecognitionCtor();
+      recognition.lang = 'vi-VN';
+      recognition.continuous = false;
+      recognition.interimResults = true;
+
+      recognition.onstart = () => {
+        setIsListening(true);
+      };
+
+      recognition.onresult = (event) => {
+        let finalTranscript = '';
+        let interimTranscript = '';
+
+        for (let i = 0; i < event.results.length; i += 1) {
+          const piece = event.results[i][0]?.transcript ?? '';
+          if (event.results[i].isFinal) {
+            finalTranscript += piece;
+          } else {
+            interimTranscript += piece;
+          }
+        }
+
+        const combinedSpeech = `${finalTranscript}${interimTranscript}`.trim();
+        if (combinedSpeech) {
+          const prefix = voiceBaseInputRef.current ? `${voiceBaseInputRef.current} ` : '';
+          setInputText(`${prefix}${combinedSpeech}`);
+        }
+      };
+
+      recognition.onerror = (event) => {
+        if (event.error !== 'aborted') {
+          setVoiceNotice(mapSpeechRecognitionError(event.error));
+        }
+        setIsListening(false);
+      };
+
+      recognition.onend = () => {
+        setIsListening(false);
+        recognitionRef.current = null;
+      };
+
+      recognitionRef.current = recognition;
+      recognition.start();
+    } catch {
+      setVoiceNotice('Không thể khởi động micro lúc này. Bạn vui lòng thử lại hoặc gõ trực tiếp.');
+      setIsListening(false);
+    }
+  };
+
+  /*
+   * Hàm đọc to hoặc dừng đọc một câu trả lời của Sinh viên AI bằng SpeechSynthesis (tiếng Việt).
+   */
+  const handleToggleReadAloud = (message: ChatMessage) => {
+    if (!isSpeechSynthesisSupported()) {
+      setVoiceNotice('Trình duyệt hiện tại chưa hỗ trợ tính năng đọc to bằng giọng nói.');
+      return;
+    }
+
+    const synth = window.speechSynthesis;
+
+    // Nếu đang đọc chính tin nhắn này thì dừng ngay
+    if (speakingMessageId === message.id) {
+      synth.cancel();
+      setSpeakingMessageId(null);
+      return;
+    }
+
+    // Ngắt câu đang đọc trước đó (nếu có) trước khi đọc câu mới
+    synth.cancel();
+    setVoiceNotice(null);
+
+    const spokenText = prepareTextForVietnameseSpeech(message.text);
+    if (!spokenText) {
+      return;
+    }
+
+    const utterance = new SpeechSynthesisUtterance(spokenText);
+    utterance.lang = 'vi-VN';
+    utterance.rate = 1.0;
+
+    const viVoice = pickVietnameseVoice(synth.getVoices());
+    if (viVoice) {
+      utterance.voice = viVoice;
+    }
+
+    utterance.onend = () => {
+      setSpeakingMessageId((currentId) => (currentId === message.id ? null : currentId));
+    };
+
+    utterance.onerror = () => {
+      setSpeakingMessageId((currentId) => (currentId === message.id ? null : currentId));
+    };
+
+    setSpeakingMessageId(message.id);
+    synth.speak(utterance);
   };
 
   /*
@@ -492,10 +685,42 @@ export function ChatPage({ pendingPrompt, onConsumePendingPrompt }: ChatPageProp
                       <ChatMessageContent text={message.text} isUserMessage={isUser} />
                     </div>
 
-                    {/* Hiển thị giờ gửi (tabular-nums để chữ số thẳng hàng gọn gàng) */}
-                    <span className="mt-1.5 px-1 text-[11px] text-slate-500 tabular-nums">
-                      {isUser ? 'Bạn' : 'Sinh viên AI'} · {message.timestamp}
-                    </span>
+                    {/* Hiển thị giờ gửi kèm nút loa đọc to cạnh mỗi câu trả lời của Sinh viên AI */}
+                    <div className="mt-1.5 flex flex-wrap items-center gap-2.5 px-1">
+                      <span className="text-[11px] text-slate-500 tabular-nums">
+                        {isUser ? 'Bạn' : 'Sinh viên AI'} · {message.timestamp}
+                      </span>
+
+                      {!isUser && (
+                        <button
+                          type="button"
+                          onClick={() => handleToggleReadAloud(message)}
+                          aria-pressed={speakingMessageId === message.id}
+                          aria-label={
+                            speakingMessageId === message.id
+                              ? 'Dừng đọc câu trả lời của Sinh viên AI'
+                              : 'Đọc to câu trả lời của Sinh viên AI'
+                          }
+                          className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
+                            speakingMessageId === message.id
+                              ? 'border-blue-300 bg-blue-50 text-blue-700'
+                              : 'border-slate-200 bg-white text-slate-600 hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700'
+                          }`}
+                        >
+                          {speakingMessageId === message.id ? (
+                            <>
+                              <Square className="h-3 w-3 fill-current" aria-hidden="true" />
+                              <span>Dừng đọc</span>
+                            </>
+                          ) : (
+                            <>
+                              <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>Đọc to</span>
+                            </>
+                          )}
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
               );
@@ -542,12 +767,46 @@ export function ChatPage({ pendingPrompt, onConsumePendingPrompt }: ChatPageProp
             )}
           </div>
 
-          {/* Khu vực nhập tin nhắn và nút Gửi */}
+          {/* Khu vực nhập tin nhắn, nút micro nói tiếng Việt và nút Gửi */}
           <form
             onSubmit={handleFormSubmit}
             className="border-t border-slate-200 bg-white p-4"
           >
-            <div className="flex items-end gap-3">
+            {/* Dòng trạng thái khi đang thu âm giọng nói hoặc thông báo quyền micro */}
+            {isListening && (
+              <div
+                role="status"
+                aria-live="polite"
+                className="mb-2.5 flex items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-800"
+              >
+                <span>Đang nghe giọng nói tiếng Việt... Bạn hãy nói câu hỏi rồi bấm micro để dừng.</span>
+                <button
+                  type="button"
+                  onClick={handleToggleVoiceInput}
+                  className="font-semibold text-rose-700 underline-offset-2 hover:underline whitespace-nowrap shrink-0"
+                >
+                  Dừng nghe
+                </button>
+              </div>
+            )}
+
+            {!isListening && voiceNotice && (
+              <div
+                role="status"
+                className="mb-2.5 flex items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-900"
+              >
+                <span>{voiceNotice}</span>
+                <button
+                  type="button"
+                  onClick={() => setVoiceNotice(null)}
+                  className="font-semibold text-amber-800 underline-offset-2 hover:underline whitespace-nowrap shrink-0"
+                >
+                  Đóng
+                </button>
+              </div>
+            )}
+
+            <div className="flex items-end gap-2.5">
               <label htmlFor="chat-message-input" className="sr-only">
                 Nhập câu hỏi C++ của bạn
               </label>
@@ -560,9 +819,30 @@ export function ChatPage({ pendingPrompt, onConsumePendingPrompt }: ChatPageProp
                 disabled={isLoading}
                 onChange={(event) => setInputText(event.target.value)}
                 onKeyDown={handleTextareaKeyDown}
-                placeholder="Nhập câu hỏi C++ hoặc dán đoạn code cần góp ý... (Enter để gửi, Shift+Enter xuống dòng)"
+                placeholder="Nhập câu hỏi C++ hoặc bấm micro để nói tiếng Việt... (Enter để gửi, Shift+Enter xuống dòng)"
                 className="max-h-40 min-h-[52px] flex-1 resize-y rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 transition-colors duration-150 focus:border-blue-600 focus:outline-none disabled:bg-slate-50 disabled:text-slate-500"
               />
+
+              {/* Nút Micro nhận diện giọng nói tiếng Việt */}
+              <button
+                type="button"
+                disabled={isLoading}
+                onClick={handleToggleVoiceInput}
+                aria-pressed={isListening}
+                aria-label={isListening ? 'Dừng nhận diện giọng nói' : 'Nói câu hỏi bằng tiếng Việt'}
+                title={isListening ? 'Dừng nghe' : 'Nói câu hỏi bằng tiếng Việt'}
+                className={`inline-flex min-h-[52px] min-w-[52px] items-center justify-center rounded-lg border px-3 py-2.5 text-sm font-medium whitespace-nowrap shrink-0 transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 disabled:cursor-not-allowed disabled:opacity-50 ${
+                  isListening
+                    ? 'border-rose-600 bg-rose-600 text-white hover:bg-rose-700'
+                    : 'border-slate-300 bg-white text-slate-700 hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700'
+                }`}
+              >
+                {isListening ? (
+                  <MicOff className="h-5 w-5" aria-hidden="true" />
+                ) : (
+                  <Mic className="h-5 w-5" aria-hidden="true" />
+                )}
+              </button>
 
               {/* Nút Gửi tin nhắn */}
               <button

@@ -5,12 +5,13 @@
  */
 
 import { useState, type ReactNode } from 'react'; // Hook quản lý trạng thái "Đã sao chép" và kiểu phần tử React
+import katex from 'katex'; // Thư viện hiển thị công thức toán học LaTeX sắc nét
 import { Check, Copy } from 'lucide-react'; // Biểu tượng sao chép và dấu tích xác nhận
 
-// Kiểu dữ liệu đại diện cho một khối nội dung sau khi tách văn bản và mã nguồn
+// Kiểu dữ liệu đại diện cho một khối nội dung sau khi tách văn bản, mã nguồn và công thức toán khối
 interface MessageSegment {
-  type: 'text' | 'code'; // Phân biệt đoạn văn bản thường và khối code
-  content: string; // Nội dung văn bản hoặc mã nguồn
+  type: 'text' | 'code' | 'mathBlock'; // Phân biệt đoạn văn bản thường, khối code và công thức toán khối
+  content: string; // Nội dung văn bản, mã nguồn hoặc biểu thức LaTeX
   language?: string; // Ngôn ngữ lập trình của khối code (ví dụ: cpp)
 }
 
@@ -69,8 +70,48 @@ const CPP_TYPE_KEYWORDS = new Set([
 ]);
 
 /*
- * Hàm tách nội dung tin nhắn thành danh sách các khối văn bản thường và khối mã ```...```.
- * Giúp mọi đoạn code C++ luôn được hiển thị riêng trong khung nền tối có tô màu cú pháp.
+ * Hàm tách các công thức toán khối ($$...$$ hoặc \[...\]) bên trong một đoạn văn bản không phải mã nguồn.
+ */
+function splitTextAndMathBlocks(textChunk: string): MessageSegment[] {
+  const result: MessageSegment[] = [];
+  const mathBlockRegex = /\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]/g;
+
+  let lastIndex = 0;
+  let match: RegExpExecArray | null = mathBlockRegex.exec(textChunk);
+
+  while (match !== null) {
+    if (match.index > lastIndex) {
+      result.push({
+        type: 'text',
+        content: textChunk.slice(lastIndex, match.index),
+      });
+    }
+
+    const formula = (match[1] ?? match[2] ?? '').trim();
+    if (formula) {
+      result.push({
+        type: 'mathBlock',
+        content: formula,
+      });
+    }
+
+    lastIndex = mathBlockRegex.lastIndex;
+    match = mathBlockRegex.exec(textChunk);
+  }
+
+  if (lastIndex < textChunk.length) {
+    result.push({
+      type: 'text',
+      content: textChunk.slice(lastIndex),
+    });
+  }
+
+  return result;
+}
+
+/*
+ * Hàm tách nội dung tin nhắn thành danh sách các khối văn bản thường, khối công thức toán và khối mã ```...```.
+ * Khối mã luôn được tách trước tiên để ký tự $ trong code không bao giờ bị nhận nhầm thành công thức toán.
  */
 function parseMessageSegments(rawText: string): MessageSegment[] {
   const segments: MessageSegment[] = [];
@@ -81,12 +122,9 @@ function parseMessageSegments(rawText: string): MessageSegment[] {
   let match: RegExpExecArray | null = codeBlockRegex.exec(rawText);
 
   while (match !== null) {
-    // Lưu phần văn bản nằm trước khối code (nếu có)
+    // Lưu phần văn bản (và tách công thức toán khối nếu có) nằm trước khối code
     if (match.index > lastIndex) {
-      segments.push({
-        type: 'text',
-        content: rawText.slice(lastIndex, match.index),
-      });
+      segments.push(...splitTextAndMathBlocks(rawText.slice(lastIndex, match.index)));
     }
 
     // Lưu khối code cùng tên ngôn ngữ (mặc định hiển thị C++ nếu không ghi rõ)
@@ -102,13 +140,46 @@ function parseMessageSegments(rawText: string): MessageSegment[] {
 
   // Lưu phần văn bản còn lại sau khối code cuối cùng
   if (lastIndex < rawText.length) {
-    segments.push({
-      type: 'text',
-      content: rawText.slice(lastIndex),
-    });
+    segments.push(...splitTextAndMathBlocks(rawText.slice(lastIndex)));
   }
 
   return segments;
+}
+
+/*
+ * Component MathFormula hiển thị một biểu thức LaTeX bằng KaTeX ở chế độ an toàn (trust: false).
+ */
+function MathFormula({
+  expression,
+  displayMode = false,
+}: {
+  expression: string;
+  displayMode?: boolean;
+}) {
+  const renderedHtml = katex.renderToString(expression, {
+    displayMode,
+    throwOnError: false,
+    strict: false,
+    trust: false,
+  });
+
+  if (displayMode) {
+    return (
+      <div
+        className="my-2 overflow-x-auto"
+        // KaTeX với trust: false chỉ xuất thẻ toán học an toàn từ biểu thức LaTeX
+        dangerouslySetInnerHTML={{ __html: renderedHtml }}
+      />
+    );
+  }
+
+  return (
+    <span
+      className="inline-block align-baseline"
+      // KaTeX với trust: false chỉ xuất thẻ toán học an toàn từ biểu thức LaTeX
+      dangerouslySetInnerHTML={{ __html: renderedHtml }}
+    />
+  );
 }
 
 /*
@@ -247,10 +318,47 @@ function CodeBlock({ code, language }: { code: string; language?: string }) {
 }
 
 /*
- * Hàm định dạng các phần tử nội tuyến trong một dòng chữ: **in đậm**, `mã ngắn` và *in nghiêng*.
+ * Hàm tách riêng các công thức toán nội tuyến ($...$ hoặc \(...\)) trong một chuỗi văn bản thường.
+ */
+function renderInlineMathTokens(text: string, keyPrefix: string): ReactNode[] {
+  const mathRegex = /(?<!\\)\$([^$\n]+?)(?<!\\)\$|\\\(([^)\n]+?)\\\)/g;
+  const parts: ReactNode[] = [];
+  let lastIndex = 0;
+  let match: RegExpExecArray | null = mathRegex.exec(text);
+  let counter = 0;
+
+  while (match !== null) {
+    if (match.index > lastIndex) {
+      parts.push(text.slice(lastIndex, match.index));
+    }
+
+    const expr = (match[1] ?? match[2] ?? '').trim();
+    if (expr) {
+      parts.push(
+        <MathFormula key={`${keyPrefix}-math-${counter++}`} expression={expr} displayMode={false} />,
+      );
+    } else {
+      parts.push(match[0]);
+    }
+
+    lastIndex = mathRegex.lastIndex;
+    match = mathRegex.exec(text);
+  }
+
+  if (lastIndex < text.length) {
+    parts.push(text.slice(lastIndex));
+  }
+
+  return parts;
+}
+
+/*
+ * Hàm định dạng các phần tử nội tuyến trong một dòng chữ:
+ * `mã ngắn` (ưu tiên cao nhất), công thức toán $...$ / \(...\), **in đậm** và *in nghiêng*.
  */
 function renderInlineMarkdown(line: string, isUserMessage: boolean): ReactNode[] {
-  const inlineRegex = /(\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*)/g;
+  const inlineRegex =
+    /(`[^`]+`|(?<!\\)\$[^$\n]+?(?<!\\)\$|\\\([^)\n]+?\\\)|\*\*[^*]+\*\*|\*[^*]+\*)/g;
   const parts: ReactNode[] = [];
   let lastIndex = 0;
   let match: RegExpExecArray | null = inlineRegex.exec(line);
@@ -262,13 +370,7 @@ function renderInlineMarkdown(line: string, isUserMessage: boolean): ReactNode[]
     }
 
     const token = match[0];
-    if (token.startsWith('**') && token.endsWith('**')) {
-      parts.push(
-        <strong key={`in-${keyCounter++}`} className="font-semibold">
-          {token.slice(2, -2)}
-        </strong>,
-      );
-    } else if (token.startsWith('`') && token.endsWith('`')) {
+    if (token.startsWith('`') && token.endsWith('`')) {
       parts.push(
         <code
           key={`in-${keyCounter++}`}
@@ -281,10 +383,36 @@ function renderInlineMarkdown(line: string, isUserMessage: boolean): ReactNode[]
           {token.slice(1, -1)}
         </code>,
       );
+    } else if (token.startsWith('$') && token.endsWith('$')) {
+      const expr = token.slice(1, -1).trim();
+      parts.push(
+        expr ? (
+          <MathFormula key={`in-${keyCounter++}`} expression={expr} displayMode={false} />
+        ) : (
+          token
+        ),
+      );
+    } else if (token.startsWith('\\(') && token.endsWith('\\)')) {
+      const expr = token.slice(2, -2).trim();
+      parts.push(
+        expr ? (
+          <MathFormula key={`in-${keyCounter++}`} expression={expr} displayMode={false} />
+        ) : (
+          token
+        ),
+      );
+    } else if (token.startsWith('**') && token.endsWith('**')) {
+      const innerText = token.slice(2, -2);
+      parts.push(
+        <strong key={`in-${keyCounter++}`} className="font-semibold">
+          {renderInlineMathTokens(innerText, `bold-${keyCounter}`)}
+        </strong>,
+      );
     } else if (token.startsWith('*') && token.endsWith('*')) {
+      const innerText = token.slice(1, -1);
       parts.push(
         <em key={`in-${keyCounter++}`} className="italic">
-          {token.slice(1, -1)}
+          {renderInlineMathTokens(innerText, `italic-${keyCounter}`)}
         </em>,
       );
     }
@@ -382,19 +510,31 @@ export function ChatMessageContent({
 
   return (
     <div className="space-y-1 text-sm break-words">
-      {segments.map((segment, index) =>
-        segment.type === 'code' ? (
-          <CodeBlock
-            key={`seg-${index}`}
-            code={segment.content}
-            language={segment.language}
-          />
-        ) : (
+      {segments.map((segment, index) => {
+        if (segment.type === 'code') {
+          return (
+            <CodeBlock
+              key={`seg-${index}`}
+              code={segment.content}
+              language={segment.language}
+            />
+          );
+        }
+        if (segment.type === 'mathBlock') {
+          return (
+            <MathFormula
+              key={`seg-${index}`}
+              expression={segment.content}
+              displayMode={true}
+            />
+          );
+        }
+        return (
           <div key={`seg-${index}`}>
             {renderFormattedTextBlock(segment.content, isUserMessage)}
           </div>
-        ),
-      )}
+        );
+      })}
     </div>
   );
 }
